@@ -1,0 +1,578 @@
+% =========================================================================
+% Script: main_evaluation.m
+% Purpose: Monte Carlo benchmark — SAGE-PSO-RVM framework
+%          Faithful implementation of Section 4.5.1 in the thesis.
+% =========================================================================
+clear; clc; close all;
+rng(42);
+
+%% =========================================================================
+%% SECTION 1: SYSTEM PARAMETERS
+%% =========================================================================
+c        = 299792458;
+fc       = 5.9e9;
+lambda   = c / fc;
+v_ms     = 20;
+nu_max   = v_ms / lambda;
+
+Ts       = 1e-9;
+T_f      = 1e-3;
+N_delay  = 100;
+N_snap   = 50;
+M_Rx     = 8;
+N_total  = M_Rx * N_snap * N_delay;
+
+tau_axis = (0:N_delay-1).' * Ts;
+u_pulse  = exp(-0.5 * ((tau_axis - 20*Ts) / (5*Ts)).^2);
+
+%% =========================================================================
+%% SECTION 2: GROUND-TRUTH CHANNEL
+%% =========================================================================
+L_true = 3;
+theta_true = [ ...
+    5*Ts,   0.9*nu_max,  pi/6,  1.0 * exp( 1j*pi/4);
+   30*Ts,  -0.4*nu_max, -pi/4,  0.5 * exp(-1j*pi/3);
+   60*Ts,   0.7*nu_max,  pi/3,  0.3 * exp( 1j*pi/6)];
+
+tau_bounds    = [0,       max(tau_axis)];
+nu_bounds     = [-nu_max, nu_max       ];
+phi_bounds    = [-pi/2,   pi/2         ];
+search_bounds = [tau_bounds; nu_bounds; phi_bounds];
+
+%% =========================================================================
+%% SECTION 3: SIMULATION SETUP
+%% =========================================================================
+SNR_dB_range = 0:5:30;
+num_MC_runs  = 50;
+L_max        = 10;
+alpha_th     = 50;       
+
+delta_tau_res = 5 * Ts;   
+delta_nu_res  = 1 / (N_snap * T_f);
+delta_phi_res = 2 / M_Rx;
+det_thresh_sq = 6.0;      
+
+%% =========================================================================
+%% SECTION 4: MAIN MONTE CARLO LOOP
+%% =========================================================================
+mc_rmse_delay_arr   = NaN(num_MC_runs, length(SNR_dB_range));
+mc_rmse_doppler_arr = NaN(num_MC_runs, length(SNR_dB_range));
+mc_rmse_phi_arr     = NaN(num_MC_runs, length(SNR_dB_range));
+mc_detection_arr    = zeros(num_MC_runs, length(SNR_dB_range));
+
+for snr_idx = 1:length(SNR_dB_range)
+    SNR_dB = SNR_dB_range(snr_idx);
+    fprintf('\n[SNR = %+3d dB] Running MC ...\n', SNR_dB);
+    
+    for mc = 1:num_MC_runs
+        Y_clean = zeros(N_total, 1);
+        for l = 1:L_true
+            Phi_l = generate_basis_vector( ...
+                theta_true(l,1), theta_true(l,2), theta_true(l,3), ...
+                u_pulse, tau_axis, M_Rx, N_snap, T_f);
+            Y_clean = Y_clean + Phi_l * theta_true(l,4);
+        end
+        sig_power   = norm(Y_clean)^2 / N_total;
+        noise_power = sig_power / 10^(SNR_dB/10);
+        noise       = sqrt(noise_power/2) * (randn(N_total,1) + 1j*randn(N_total,1));
+        Y           = Y_clean + noise;
+
+        beta          = N_total / (norm(Y)^2 + eps);
+        S_active      = struct('id', {}, 'tau', {}, 'nu', {}, 'phi', {}, 'w', {}, 'alpha', {});
+        PHI_matrix    = complex(zeros(N_total, L_max));
+        y_reconstruct = zeros(N_total, 1);
+        y_res         = Y;
+        fail_count    = 0;  
+     
+        for l_out = 1:L_max
+            snap_S        = S_active;
+            snap_n_cols   = l_out - 1;
+            if snap_n_cols > 0
+                snap_PHI_cols = PHI_matrix(:, 1:snap_n_cols);
+            else
+                snap_PHI_cols = [];
+            end
+            snap_b   = beta;
+            snap_yr  = y_reconstruct;
+
+            theta_new = global_pso_search(y_res, u_pulse, tau_axis, M_Rx, N_snap, T_f, search_bounds, []);
+         
+            new_path = struct('id', l_out, 'tau', theta_new(1), 'nu', theta_new(2), ...
+                              'phi', theta_new(3), 'w', 0, 'alpha', 1e-3);
+            S_active = [S_active; new_path];
+            
+            PHI_matrix(:, l_out) = generate_basis_vector( ...
+                theta_new(1), theta_new(2), theta_new(3), ...
+                u_pulse, tau_axis, M_Rx, N_snap, T_f);
+
+            inner_iter = 0;
+            converged  = false;
+
+            while ~converged && inner_iter < 20
+                inner_iter = inner_iter + 1;
+                beta_old = beta;
+
+                if ~isempty(S_active)
+                    alpha_old_vec = [S_active.alpha];
+                else
+                    alpha_old_vec = [];
+                end
+
+                prune_mask = false(length(S_active), 1);
+
+                for l_in = 1:length(S_active)
+                    Phi_l_cur  = PHI_matrix(:, S_active(l_in).id);
+                    w_l_cur    = S_active(l_in).w;
+                    y_others   = y_reconstruct - Phi_l_cur * w_l_cur;
+                    x_hat_l    = Y - y_others;
+
+                    tau_new = pso_1d_tau_vec( ...
+                        x_hat_l, S_active(l_in).tau, S_active(l_in).nu, S_active(l_in).phi, ...
+                        u_pulse, tau_axis, M_Rx, N_snap, T_f, search_bounds);
+                    S_active(l_in).tau = tau_new;
+
+                    phi_new = pso_1d_phi_vec( ...
+                        x_hat_l, tau_new, S_active(l_in).nu, S_active(l_in).phi, ...
+                        u_pulse, tau_axis, M_Rx, N_snap, T_f, search_bounds);
+                    S_active(l_in).phi = phi_new;
+
+                    nu_new = pso_1d_nu_vec( ...
+                        x_hat_l, tau_new, S_active(l_in).nu, phi_new, ...
+                        u_pulse, tau_axis, M_Rx, N_snap, T_f, search_bounds);
+                    S_active(l_in).nu = nu_new;
+
+                    Phi_l_new = generate_basis_vector( ...
+                        tau_new, nu_new, phi_new, u_pulse, tau_axis, M_Rx, N_snap, T_f);
+                    PHI_matrix(:, S_active(l_in).id) = Phi_l_new;
+
+                    E_l      = real(Phi_l_new' * Phi_l_new);
+                    Sigma_ll = 1 / (S_active(l_in).alpha + beta * E_l);
+                    w_l      = beta * Sigma_ll * (Phi_l_new' * x_hat_l);
+                    gamma_l  = max(0, min(1, real(1 - S_active(l_in).alpha * Sigma_ll)));
+                    alpha_l  = gamma_l / (abs(w_l)^2 + 1e-10);
+
+                    if alpha_l > alpha_th
+                        prune_mask(l_in) = true;
+                        y_reconstruct = y_reconstruct - Phi_l_cur * w_l_cur;
+                        continue;
+                    end
+
+                    S_active(l_in).w     = w_l;
+                    S_active(l_in).alpha = alpha_l;
+                    y_reconstruct = y_others + Phi_l_new * w_l;
+                end 
+
+                if any(prune_mask)
+                    S_active(prune_mask) = [];
+                    if isempty(S_active)
+                        y_reconstruct = zeros(N_total, 1);
+                        beta = N_total / (norm(Y)^2 + eps);
+                        break;
+                    end
+                    w_vec         = [S_active.w].';
+                    active_ids    = [S_active.id];
+                    y_reconstruct = PHI_matrix(:, active_ids) * w_vec;
+                end
+
+                L_surv   = length(S_active);
+                sum_gam  = 0;
+                for k = 1:L_surv
+                    aid     = S_active(k).id;
+                    E_k     = real(PHI_matrix(:,aid)' * PHI_matrix(:,aid));
+                    Sig_kk  = 1 / (S_active(k).alpha + beta * E_k);
+                    sum_gam = sum_gam + max(0, min(1, real(1 - S_active(k).alpha * Sig_kk)));
+                end
+                resid_nrg = norm(Y - y_reconstruct)^2;
+                beta = max(1e-10, (N_total - sum_gam) / (resid_nrg + 1e-10));
+
+                beta_conv = abs(beta - beta_old) / (beta_old + eps) < 1e-3;
+                if ~isempty(S_active) && length([S_active.alpha]) == length(alpha_old_vec)
+                    alpha_conv = all(abs([S_active.alpha] - alpha_old_vec) ./ ...
+                                     (alpha_old_vec + eps) < 1e-3);
+                else
+                    alpha_conv = true; 
+                end
+                converged = beta_conv && alpha_conv;
+            end 
+
+            surviving_ids = [];
+            if ~isempty(S_active)
+                surviving_ids = [S_active.id];
+            end
+            
+            if ~ismember(l_out, surviving_ids)
+                fail_count = fail_count + 1;
+                S_active = snap_S;
+                if snap_n_cols > 0
+                    PHI_matrix(:, 1:snap_n_cols) = snap_PHI_cols;
+                end
+                PHI_matrix(:, l_out) = 0;
+                y_reconstruct = snap_yr;
+                y_res = Y - y_reconstruct;
+                
+                if fail_count >= 2
+                    break;
+                else
+                    if ~isempty(S_active)
+                        w_cur     = [S_active.w].';
+                        ids_cur   = [S_active.id];
+                        y_rec_cur = PHI_matrix(:, ids_cur) * w_cur;
+                        resid_cur = norm(Y - y_rec_cur)^2;
+                        beta      = max(1e-10, N_total / (resid_cur + eps));
+                    else
+                        beta = N_total / (norm(Y)^2 + eps);
+                    end
+                    continue; 
+                end
+            else
+                fail_count = 0; 
+            end
+            y_res = Y - y_reconstruct;
+        end 
+
+        L_est = length(S_active);
+        if L_est > 0
+            est_tau = [S_active.tau].';
+            est_nu  = [S_active.nu ].';
+            est_phi = [S_active.phi].';
+
+            cost_matrix = zeros(L_true, L_est);
+            for t = 1:L_true
+                for e = 1:L_est
+                    cost_matrix(t,e) = ...
+                        ((theta_true(t,1) - est_tau(e)) / delta_tau_res)^2 + ...
+                        ((theta_true(t,2) - est_nu(e) ) / delta_nu_res )^2 + ...
+                        ((theta_true(t,3) - est_phi(e)) / delta_phi_res)^2;
+                end
+            end
+
+            assignment = greedy_assignment(cost_matrix);
+            n_pairs = size(assignment, 1);
+            err_tau = zeros(n_pairs,1);
+            err_nu  = zeros(n_pairs,1);
+            err_phi = zeros(n_pairs,1);
+            costs   = zeros(n_pairs,1);
+
+            for m = 1:n_pairs
+                ti = assignment(m,1); ei = assignment(m,2);
+                costs(m)   = cost_matrix(ti,ei);
+                err_tau(m) = theta_true(ti,1) - est_tau(ei);
+                err_nu(m)  = theta_true(ti,2) - est_nu(ei);
+                err_phi(m) = theta_true(ti,3) - est_phi(ei);
+            end
+
+            n_det = sum(costs < det_thresh_sq);
+            n_fa  = L_est - n_det; % Đếm số đường truyền rác (False Alarm)
+            
+            % KHÔI PHỤC LUẬT CHẤM ĐIỂM NGHIÊM NGẶT CHUẨN IEEE:
+            % Bắt buộc phải tìm đủ 3 đường VÀ không được có bất kỳ đường rác nào
+            if (n_pairs == L_true) && (n_det == L_true) && (n_fa == 0)
+                mc_detection_arr(mc, snr_idx) = 1;
+            end
+
+            valid = costs < det_thresh_sq;
+            if any(valid)
+                mc_rmse_delay_arr(mc, snr_idx)   = sqrt(mean(err_tau(valid).^2));
+                mc_rmse_doppler_arr(mc, snr_idx) = sqrt(mean(err_nu(valid).^2));
+                mc_rmse_phi_arr(mc, snr_idx)     = sqrt(mean(err_phi(valid).^2));
+            end
+        end
+    end 
+end 
+
+rmse_delay_log     = zeros(length(SNR_dB_range), 1);
+rmse_doppler_log   = zeros(length(SNR_dB_range), 1);
+rmse_phi_log       = zeros(length(SNR_dB_range), 1);
+detection_rate_log = zeros(length(SNR_dB_range), 1);
+
+for snr_idx = 1:length(SNR_dB_range)
+    delay_col = mc_rmse_delay_arr(:, snr_idx);
+    dopp_col  = mc_rmse_doppler_arr(:, snr_idx);
+    phi_col   = mc_rmse_phi_arr(:, snr_idx);
+    
+    rmse_delay_log(snr_idx)   = mean(delay_col(~isnan(delay_col)));
+    rmse_doppler_log(snr_idx) = mean(dopp_col(~isnan(dopp_col)));
+    rmse_phi_log(snr_idx)     = mean(phi_col(~isnan(phi_col)));
+    
+    detection_rate_log(snr_idx) = 100 * sum(mc_detection_arr(:, snr_idx)) / num_MC_runs;
+end
+
+%% =========================================================================
+%% SECTION 5: PLOTS
+%% =========================================================================
+figure('Name','SAGE-PSO-RVM Benchmark','Position',[100 100 1200 800]);
+
+subplot(2,2,1);
+yyaxis left;  semilogy(SNR_dB_range, rmse_delay_log*1e9,  '-o','LineWidth',2);
+ylabel('RMSE Delay (ns)');
+yyaxis right; semilogy(SNR_dB_range, rmse_doppler_log,    '-s','LineWidth',2);
+ylabel('RMSE Doppler (Hz)');
+grid on; box on; xlabel('SNR (dB)'); title('RMSE Delay & Doppler');
+
+subplot(2,2,2);
+semilogy(SNR_dB_range, rmse_phi_log*(180/pi), '-d','LineWidth',2,'Color','#D95319');
+grid on; box on; xlabel('SNR (dB)'); ylabel('RMSE AoA (deg)');
+title('RMSE Azimuth AoA');
+
+subplot(2,2,[3 4]);
+plot(SNR_dB_range, detection_rate_log, '-kd','LineWidth',2,'MarkerFaceColor','k');
+ylim([0 105]); grid on; box on;
+xlabel('SNR (dB)'); ylabel('Detection Rate (%)');
+title('Strict Multipath Detection Rate vs. SNR');
+
+%% =========================================================================
+%% SECTION 6: LOCAL FUNCTIONS - VECTORIZED & TUNED
+%% =========================================================================
+
+function tau_best = pso_1d_tau_vec(x_hat, tau_old, nu_fix, phi_fix, u, tau_axis, M_Rx, N_snap, T_f, bounds)
+    N_delay = length(tau_axis);
+    lb = max(bounds(1,1), tau_old - 20e-9); 
+    ub = min(bounds(1,2), tau_old + 20e-9);
+    if lb >= ub, tau_best = tau_old; return; end
+
+    c_fix   = exp(-1j * pi * (0:M_Rx-1).' * sin(phi_fix));
+    d_fix   = exp( 1j * 2*pi * nu_fix * (0:N_snap-1).' * T_f);
+    S_vec   = kron(d_fix, c_fix);
+    X_mat   = reshape(x_hat, N_snap*M_Rx, N_delay);
+    proj    = S_vec' * X_mat;
+    norm_S2 = N_snap * M_Rx;
+
+    P = 20; I = 60; 
+    w_in = 0.7298; c1 = 1.4962; c2 = 1.4962;
+    v_max = 0.2 * (ub - lb);
+
+    pos = lb + rand(1,P) * (ub - lb);
+    pos(1) = tau_old;
+    vel = zeros(1,P);
+    pbest = pos;  pbest_val = -inf(1,P);
+    gbest = pos(1); gbest_val = -inf;
+    stall_count = 0; prev_gbest_val = gbest_val;
+
+    for iter = 1:I
+        queries  = bsxfun(@minus, tau_axis, pos);
+        U_del    = reshape(interp1(tau_axis, u, queries(:), 'linear', 0), size(queries));
+        dots     = proj * conj(U_del);
+        norms2   = sum(abs(U_del).^2, 1);
+        vals     = (abs(dots).^2) ./ (norms2 * norm_S2 + eps);
+
+        improved_p = vals > pbest_val;
+        pbest_val(improved_p) = vals(improved_p);
+        pbest(improved_p)     = pos(improved_p);
+        
+        [cur_best, idx] = max(vals);
+        if cur_best > gbest_val
+            gbest_val = cur_best; gbest = pos(idx);
+        end
+
+        if abs(gbest_val - prev_gbest_val) < 1e-8
+            stall_count = stall_count + 1;
+            if stall_count >= 10, break; end
+        else
+            stall_count = 0;
+        end
+        prev_gbest_val = gbest_val;
+
+        r1 = rand(1,P); r2 = rand(1,P);
+        vel = w_in*vel + c1*r1.*(pbest-pos) + c2*r2.*(gbest-pos);
+        vel = max(-v_max, min(v_max, vel));
+        pos = max(lb, min(ub, pos + vel));
+    end
+    tau_best = gbest;
+end
+
+function phi_best = pso_1d_phi_vec(x_hat, tau_fix, nu_fix, phi_old, u, tau_axis, M_Rx, N_snap, T_f, bounds)
+    N_delay = length(tau_axis);
+    lb = max(bounds(3,1), phi_old - 0.8);
+    ub = min(bounds(3,2), phi_old + 0.8);
+    if lb >= ub, phi_best = phi_old; return; end
+
+    u_del   = interp1(tau_axis, u, tau_axis - tau_fix, 'linear', 0);
+    d_fix   = exp(1j * 2*pi * nu_fix * (0:N_snap-1).' * T_f);
+    X_mat   = reshape(x_hat, N_snap*M_Rx, N_delay);
+    proj_u  = X_mat * conj(u_del);
+    P_mat   = reshape(proj_u, M_Rx, N_snap);
+    w       = P_mat * conj(d_fix);
+    norm_sq = norm(u_del)^2 * N_snap * M_Rx;
+
+    P = 20; I = 60; 
+    w_in = 0.7298; c1 = 1.4962; c2 = 1.4962;
+    v_max = 0.2 * (ub - lb);
+
+    pos = lb + rand(1,P) * (ub - lb);
+    pos(1) = phi_old;
+    vel = zeros(1,P);
+    pbest = pos;  pbest_val = -inf(1,P);
+    gbest = pos(1); gbest_val = -inf;
+    stall_count = 0; prev_gbest_val = gbest_val;
+
+    for iter = 1:I
+        C_mat = exp(-1j * pi * (0:M_Rx-1).' * sin(pos));
+        dots = C_mat' * w;
+        vals = (abs(dots).^2 / (norm_sq + eps)).';
+
+        improved_p = vals > pbest_val;
+        pbest_val(improved_p) = vals(improved_p);
+        pbest(improved_p)     = pos(improved_p);
+        
+        [cur_best, idx] = max(vals);
+        if cur_best > gbest_val
+            gbest_val = cur_best; gbest = pos(idx);
+        end
+
+        if abs(gbest_val - prev_gbest_val) < 1e-8
+            stall_count = stall_count + 1;
+            if stall_count >= 10, break; end
+        else
+            stall_count = 0;
+        end
+        prev_gbest_val = gbest_val;
+
+        r1 = rand(1,P); r2 = rand(1,P);
+        vel = w_in*vel + c1*r1.*(pbest-pos) + c2*r2.*(gbest-pos);
+        vel = max(-v_max, min(v_max, vel));
+        pos = max(lb, min(ub, pos + vel));
+    end
+    phi_best = gbest;
+end
+
+function nu_best = pso_1d_nu_vec(x_hat, tau_fix, nu_old, phi_fix, u, tau_axis, M_Rx, N_snap, T_f, bounds)
+    N_delay = length(tau_axis);
+    nu_window = max(200, 0.5 * (bounds(2,2) - bounds(2,1)));
+    lb = max(bounds(2,1), nu_old - nu_window);
+    ub = min(bounds(2,2), nu_old + nu_window);
+    if lb >= ub, nu_best = nu_old; return; end
+
+    u_del   = interp1(tau_axis, u, tau_axis - tau_fix, 'linear', 0);
+    c_fix   = exp(-1j * pi * (0:M_Rx-1).' * sin(phi_fix));
+    X_mat   = reshape(x_hat, N_snap*M_Rx, N_delay);
+    proj_u  = X_mat * conj(u_del);
+    P_mat   = reshape(proj_u, M_Rx, N_snap);
+    h       = c_fix' * P_mat;
+    norm_sq = norm(u_del)^2 * N_snap * M_Rx;
+    t_vec   = (0:N_snap-1).' * T_f;
+
+    P = 20; I = 60; 
+    w_in = 0.7298; c1 = 1.4962; c2 = 1.4962;
+    v_max = 0.2 * (ub - lb);
+
+    pos = lb + rand(1,P) * (ub - lb);
+    pos(1) = nu_old;
+    vel = zeros(1,P);
+    pbest = pos;  pbest_val = -inf(1,P);
+    gbest = pos(1); gbest_val = -inf;
+    stall_count = 0; prev_gbest_val = gbest_val;
+
+    for iter = 1:I
+        D_mat = exp(1j * 2*pi * t_vec * pos);
+        dots = h * conj(D_mat);
+        vals = abs(dots).^2 / (norm_sq + eps);
+
+        improved_p = vals > pbest_val;
+        pbest_val(improved_p) = vals(improved_p);
+        pbest(improved_p)     = pos(improved_p);
+        
+        [cur_best, idx] = max(vals);
+        if cur_best > gbest_val
+            gbest_val = cur_best; gbest = pos(idx);
+        end
+
+        if abs(gbest_val - prev_gbest_val) < 1e-8
+            stall_count = stall_count + 1;
+            if stall_count >= 10, break; end
+        else
+            stall_count = 0;
+        end
+        prev_gbest_val = gbest_val;
+
+        r1 = rand(1,P); r2 = rand(1,P);
+        vel = w_in*vel + c1*r1.*(pbest-pos) + c2*r2.*(gbest-pos);
+        vel = max(-v_max, min(v_max, vel));
+        pos = max(lb, min(ub, pos + vel));
+    end
+    nu_best = gbest;
+end
+
+function theta_best = global_pso_search(y_res, u, tau_axis, M_Rx, N_snap, T_f, bounds, seed_pos)
+    N_delay = length(tau_axis);
+    
+    P = 200; I = 100; 
+    w_in = 0.7298; c1 = 1.4962; c2 = 1.4962;
+    v_max = 0.2 * (bounds(:,2) - bounds(:,1));
+    t_vec = (0:N_snap-1).' * T_f;
+    m_vec = (0:M_Rx-1).';
+
+    X_mat_y = reshape(y_res, N_snap*M_Rx, N_delay);
+
+    if exist('lhsdesign','file')
+        pos = bounds(:,1) + lhsdesign(P,3).' .* (bounds(:,2) - bounds(:,1));
+    else
+        pos = bounds(:,1) + rand(3,P) .* (bounds(:,2) - bounds(:,1));
+    end
+    if nargin >= 8 && ~isempty(seed_pos)
+        pos(:,1) = seed_pos(:);
+    end
+
+    vel = zeros(3,P);
+    pbest = pos;  pbest_val = -inf(1,P);
+    gbest = pos(:,1); gbest_val = -inf;
+
+    for iter = 1:I
+        queries = bsxfun(@minus, tau_axis, pos(1,:));
+        U_del   = reshape(interp1(tau_axis, u, queries(:), 'linear', 0), size(queries));
+
+        Z_mat = X_mat_y * conj(U_del);
+
+        C_mat = exp(-1j * pi * m_vec * sin(pos(3,:))); 
+        D_mat = exp( 1j * 2*pi * t_vec * pos(2,:));    
+        
+        C_reshaped = reshape(C_mat, M_Rx, 1, P);
+        D_reshaped = reshape(D_mat, 1, N_snap, P);
+        S_mat = bsxfun(@times, C_reshaped, D_reshaped); 
+        S_mat = reshape(S_mat, M_Rx*N_snap, P);         
+        
+        dots = sum(conj(S_mat) .* Z_mat, 1); 
+        norm2_u = sum(abs(U_del).^2, 1);     
+        vals = (abs(dots).^2) ./ (norm2_u * N_snap * M_Rx + eps);
+
+        improved_p = vals > pbest_val;
+        pbest_val(improved_p) = vals(improved_p);
+        pbest(:, improved_p)  = pos(:, improved_p);
+        
+        [cur_best, idx] = max(vals);
+        if cur_best > gbest_val
+            gbest_val = cur_best;
+            gbest     = pos(:, idx);
+        end
+
+        r1 = rand(3,P); r2 = rand(3,P);
+        vel = w_in*vel + c1*r1.*(pbest - pos) + c2*r2.*bsxfun(@minus, gbest, pos);
+        vel = max(-v_max, min(v_max, vel));
+        pos = max(bounds(:,1), min(bounds(:,2), pos+vel));
+    end
+    theta_best = gbest.';
+end
+
+function Phi_vec = generate_basis_vector(tau, nu, phi, u, tau_axis, M_Rx, N_snap, T_f)
+    u_del   = interp1(tau_axis, u, tau_axis - tau, 'linear', 0);
+    c_array = exp(-1j * pi * (0:M_Rx-1).' * sin(phi));
+    d_phase = exp( 1j * 2*pi * nu * (0:N_snap-1).' * T_f);
+    Phi_vec = kron(u_del, kron(d_phase, c_array));
+end
+
+function assignment = greedy_assignment(cost_matrix)
+    [n_true, n_est] = size(cost_matrix);
+    assignment = zeros(min(n_true,n_est), 2);
+    n_assigned = 0;
+    used_t = false(n_true,1); used_e = false(n_est,1);
+    [~, sort_idx] = sort(cost_matrix(:));
+    for k = 1:numel(sort_idx)
+        [t,e] = ind2sub([n_true,n_est], sort_idx(k));
+        if ~used_t(t) && ~used_e(e)
+            n_assigned = n_assigned + 1;
+            assignment(n_assigned,:) = [t,e];
+            used_t(t) = true; used_e(e) = true;
+            if n_assigned == min(n_true,n_est), break; end
+        end
+    end
+    assignment = assignment(1:n_assigned,:);
+end
